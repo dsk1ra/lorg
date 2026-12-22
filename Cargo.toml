@@ -1,0 +1,16 @@
+[package]
+name = "lorg"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "One terminal UI for hardware, processes, sockets, open files and the last 30 days of a Linux machine"
+repository = "https://github.com/dsk1ra/lorg"
+
+[dependencies]
+libc = "0.2.192"
+nvml-wrapper = "0.13.0"
+procfs = "0.18.0"
+ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde_json = "1.0.157"
