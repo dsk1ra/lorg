@@ -16,10 +16,15 @@ pub fn now() -> i64 {
 }
 
 // ponytail: raw 15 s rows kept 30 days, no rollup (~100 MB when full on a mostly idle laptop); add minute rollups if it grows past that.
-pub fn record() -> rusqlite::Result<()> {
+pub fn record() -> Result<(), Box<dyn std::error::Error>> {
     let p = path();
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
+    }
+    // two recorders would write every sample twice. The lock goes when this process does, however it ends
+    let lock = std::fs::File::create(p.with_extension("lock"))?;
+    if let Err(std::fs::TryLockError::WouldBlock) = lock.try_lock() {
+        return Err("another recorder is already writing there".into());
     }
     let db = Connection::open(&p)?;
     db.busy_timeout(Duration::from_secs(5))?;
@@ -30,22 +35,17 @@ pub fn record() -> rusqlite::Result<()> {
          CREATE INDEX IF NOT EXISTS proc_ts ON proc(ts);
          CREATE TABLE IF NOT EXISTS boot_errs(boot TEXT, drive TEXT, errs INTEGER, PRIMARY KEY(boot, drive));",
     )?;
-    // each card's own load, added 2026-12-21; until then only the higher of the two was kept in gpu.
-    // Fails, harmlessly, once the column is there
-    for c in ["igpu", "dgpu"] {
-        let _ = db.execute(&format!("ALTER TABLE sys ADD COLUMN {c} REAL"), []);
-    }
     let mut s = Sampler::new();
     s.sample(false);
     let mut based = false;
     for n in 0u64.. {
         // each drive's error log count as early in the boot as we run, so the TUI can show what
-        // came after; the first value of a boot wins if the recorder restarts. Retried until
-        // udisks answers, which it may not yet do this early in boot.
-        if !based {
-            // only the drives with SMART: without it udisks has not answered yet, or never will
+        // came after; the first value of a boot wins if the recorder restarts. Retried for five
+        // minutes, as udisks may not answer yet this early in boot.
+        if !based && n < 20 {
+            // only the drives that count errors: without one udisks has not answered yet, or never will
             let mut disks = crate::sample::smart();
-            disks.retain(|d| !d.a.is_empty());
+            disks.retain(|d| d.a.contains_key("num_err_log_entries"));
             for d in &disks {
                 db.execute("INSERT OR IGNORE INTO boot_errs VALUES (?1,?2,?3)", params![boot_id(), d.id, d.get("num_err_log_entries") as i64])?;
             }
@@ -95,17 +95,22 @@ pub fn boot_id() -> String {
 
 /// Each drive's error log count when the recorder first saw it this boot. Empty when it has not.
 pub fn boot_errs() -> HashMap<String, u64> {
-    let Some(db) = open() else { return HashMap::new() };
+    let Ok(Some(db)) = open() else { return HashMap::new() };
     let Ok(mut q) = db.prepare("SELECT drive, errs FROM boot_errs WHERE boot = ?1") else { return HashMap::new() };
     q.query_map([boot_id()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default()
 }
 
-pub fn open() -> Option<Connection> {
-    let db = Connection::open_with_flags(path(), OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    db.busy_timeout(Duration::from_secs(2)).ok()?;
-    Some(db)
+/// The history to read from, None when there is none yet, or why it cannot be read.
+pub fn open() -> rusqlite::Result<Option<Connection>> {
+    if !path().exists() {
+        return Ok(None);
+    }
+    let db = Connection::open_with_flags(path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // the screen stands still meanwhile, and the recorder is done in a few milliseconds
+    db.busy_timeout(Duration::from_millis(250))?;
+    Ok(Some(db))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -118,22 +123,22 @@ pub struct Point {
 }
 
 /// `n` buckets covering [from, to); None where nothing was recorded.
-pub fn series(db: &Connection, from: i64, to: i64, n: usize) -> Vec<Option<Point>> {
+pub fn series(db: &Connection, from: i64, to: i64, n: usize) -> rusqlite::Result<Vec<Option<Point>>> {
     let mut out = vec![None; n];
-    // rows from before the split have no per-card load and read as 0: which card the old gpu value came from is unknown
+    // a machine without one of the cards has no load for it, and reads as 0
     let q = "SELECT (ts - ?1) * ?3 / (?2 - ?1) AS b, avg(cpu), avg(mem), avg(coalesce(igpu, 0)), avg(coalesce(dgpu, 0)), avg(coalesce(cpu_t, 0))
              FROM sys WHERE ts >= ?1 AND ts < ?2 GROUP BY b";
-    if let Ok(mut st) = db.prepare_cached(q) {
-        let rows = st.query_map(params![from, to, n as i64], |r| {
-            Ok((r.get::<_, i64>(0)?, Point { cpu: r.get(1)?, mem: r.get(2)?, igpu: r.get(3)?, dgpu: r.get(4)?, temp: r.get(5)? }))
-        });
-        for (b, p) in rows.into_iter().flatten().flatten() {
-            if let Some(slot) = out.get_mut(b as usize) {
-                *slot = Some(p);
-            }
+    let mut st = db.prepare_cached(q)?;
+    let rows = st.query_map(params![from, to, n as i64], |r| {
+        Ok((r.get::<_, i64>(0)?, Point { cpu: r.get(1)?, mem: r.get(2)?, igpu: r.get(3)?, dgpu: r.get(4)?, temp: r.get(5)? }))
+    })?;
+    for row in rows {
+        let (b, p) = row?;
+        if let Some(slot) = out.get_mut(b as usize) {
+            *slot = Some(p);
         }
     }
-    out
+    Ok(out)
 }
 
 pub struct Top {

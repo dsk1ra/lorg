@@ -4,6 +4,8 @@ Description=lorg history recorder
 [Service]
 ExecStart=/usr/local/bin/lorg record
 Restart=on-failure
+# spaced out, so that trouble at startup does not use up systemd's five tries
+RestartSec=15
 Nice=10
 IOSchedulingClass=idle
 StateDirectory=lorg
@@ -11,6 +13,13 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# not ProtectClock or PrivateDevices: they hide /dev/nvidia*, and with it the card's load
 
 [Install]
 WantedBy=multi-user.target

@@ -128,28 +128,56 @@ pub fn pingpong(over: usize, ms: u128) -> usize {
     }
 }
 
-/// `p` cut to `budget` characters. Idle lines keep their tail ("…/lib64/libc.so.6") so the
+/// Cells that a character takes on screen: two for Chinese, Japanese, Korean and most emoji.
+fn cells(c: char) -> usize {
+    if c.is_ascii() { 1 } else { Span::raw(c.to_string()).width() }
+}
+
+/// `s` cut to `w` cells with "…" at the end when longer.
+pub fn clip(s: &str, w: usize) -> String {
+    if s.chars().map(cells).sum::<usize>() <= w {
+        return s.to_string();
+    }
+    let mut used = 1; // the "…"
+    let head = s.chars().take_while(|&c| {
+        used += cells(c);
+        used <= w
+    });
+    head.chain(std::iter::once('…')).collect()
+}
+
+/// Whether the user asked for no colours (no-color.org): what only a colour would say needs a character.
+pub fn no_color() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
+/// `p` cut to `budget` cells. Idle lines keep their tail ("…/lib64/libc.so.6") so the
 /// file name stays; with `scroll` (ms since selection) the window slides over the whole line.
 /// Returns the text and whether it is moving.
 pub fn fit(p: &str, budget: usize, scroll: Option<u128>) -> (String, bool) {
-    let c: Vec<char> = p.chars().collect();
-    if c.len() <= budget {
+    let c: Vec<(char, usize)> = p.chars().map(|c| (c, cells(c))).collect();
+    if c.iter().map(|x| x.1).sum::<usize>() <= budget {
         return (p.to_string(), false);
     }
     if budget < 2 {
         return (String::new(), false);
     }
+    // where the longest end that takes `room` cells starts
+    let tail = |room: usize| {
+        let mut used = 0;
+        c.len() - c.iter().rev().take_while(|x| { used += x.1; used <= room }).count()
+    };
     match scroll {
         Some(ms) => {
-            let off = pingpong(c.len() - budget, ms);
-            (c[off..off + budget].iter().collect(), true)
+            let mut used = 0;
+            (c[pingpong(tail(budget), ms)..].iter().take_while(|x| { used += x.1; used <= budget }).map(|x| x.0).collect(), true)
         }
-        None => (std::iter::once('…').chain(c[c.len() - (budget - 1)..].iter().copied()).collect(), false),
+        None => (std::iter::once('…').chain(c[tail(budget - 1)..].iter().map(|x| x.0)).collect(), false),
     }
 }
 
-/// A gauge `width` cells wide, half-cell precision: the same heavy line, lit where filled, in the
-/// load gradient along its length unless `style` brings its own colour.
+/// A gauge `width` cells wide, half-cell precision: a heavy line where filled, in the load gradient
+/// along its length unless `style` brings its own colour, and a thin one for the rest.
 pub fn bar(frac: f64, width: usize, style: Style) -> Vec<Span<'static>> {
     let halves = (frac.clamp(0.0, 1.0) * width as f64 * 2.0).round() as usize;
     let used = halves.div_ceil(2);
@@ -159,7 +187,7 @@ pub fn bar(frac: f64, width: usize, style: Style) -> Vec<Span<'static>> {
             Span::styled(ch, if style.fg.is_none() { style.fg(load((i as f64 + 0.5) / width as f64)) } else { style })
         })
         .collect();
-    out.push(Span::styled("━".repeat(width.saturating_sub(used)), Style::new().fg(TRACK)));
+    out.push(Span::styled("─".repeat(width.saturating_sub(used)), Style::new().fg(TRACK)));
     out
 }
 
@@ -323,9 +351,9 @@ mod tests {
     #[test]
     fn shapes() {
         let b: String = bar(0.5, 4, Style::new()).iter().map(|s| s.content.to_string()).collect();
-        assert_eq!(b, "━━━━");
+        assert_eq!(b, "━━──");
         let b: String = bar(0.4, 4, Style::new()).iter().map(|s| s.content.to_string()).collect();
-        assert_eq!(b, "━╸━━");
+        assert_eq!(b, "━╸──");
         // 2 rows = 8 dots: 0 is blank, 0.01 still shows one dot, 1.0 fills the column
         let g: Vec<String> = braille(&[0.0, 0.01, 0.5, 1.0], 2, 2, |_| Style::new()).iter().map(|l| l.to_string()).collect();
         assert_eq!(g, ["\u{2800}\u{28B8}", "\u{2880}\u{28FF}"]); // 0.5 fills only the bottom row

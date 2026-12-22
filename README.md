@@ -6,7 +6,7 @@ Linux only. Version 0.1, developed on one laptop so far, so check [what works wh
 
 ## What was busy at 3 am?
 
-![The history tab, with the cursor on a spike at 03:28 and the backup program that caused it](docs/history.png)
+![The history tab, with the cursor on a spike around 03:30 and the backup program that caused it](docs/history.png)
 
 A small recorder saves a sample every 15 seconds and keeps 30 days. Move the cursor to the spike, and the table names the programs that were busy then. Here it was `restic`, the nightly backup.
 
@@ -36,17 +36,33 @@ Type a path in **files**. You get every process that has something in it open, m
 
 **hardware** shows how worn the battery is, how many hours a drive has run and whether it reports errors, next to the usual loads and temperatures. None of it needs root. An NVIDIA card that is asleep stays asleep: lorg waits for something else to wake it.
 
-## How small can the window be?
+## Does it fit my window?
+
+From 30 columns by 10 rows up, yes. lorg rearranges itself for the shape it gets.
+
+![Four windows side by side, each 30 columns wide and 50 rows tall: hardware, procs, net and history](docs/tall.png)
+
+Full height and as narrow as it goes: four windows, 30×50 each. Columns drop out in order of importance and the panels stack.
+
+![The hardware tab at 95 columns by 50 rows](docs/half.png)
+
+Half a screen, 95×50. The CPU and the graphics cards share the top, and everything else gets the full width.
+
+![Two windows above each other, each 140 columns wide and 12 rows tall: hardware and history](docs/strip.png)
+
+A strip along the edge, 140×12. **hardware** swaps its panels for one row per item, and **history** puts the programs beside the chart.
 
 ![One 80x24 terminal split into four panes, each running lorg on a different tab](docs/small.png)
 
-This is one 80×24 terminal with four lorgs in it. As a pane shrinks, columns and panels go in order of importance, and **hardware** swaps its panels for one row per item, at 80×24 on most machines. All five tabs still work at 30×10.
+One plain 80×24 terminal, with four lorgs in it.
+
+Below 30×10, lorg only says how many columns or rows are missing, and ignores every key except `q` and `Ctrl+C` until the window is big enough again.
 
 ## When another tool fits better
 
 - **btop** if you want themes, a mouse, or macOS and BSD.
 - **atop** if the history must be complete. It logs every active process, while lorg keeps at most the 30 busiest of each sample.
-- **nvtop** for the load of Intel graphics or of several NVIDIA cards.
+- **nvtop** for the GPU's clocks, power draw and video engines.
 - **lsof** and **ss** in scripts. lorg has no plain-text output.
 
 ## Install
@@ -67,7 +83,7 @@ sudo install -Dm644 lorg-record.service /etc/systemd/system/
 sudo systemctl enable --now lorg-record
 ```
 
-To update, pull, build and install again, then run `sudo systemctl restart lorg-record`.
+To update, pull, build and install both files again, then run `sudo systemctl daemon-reload` and `sudo systemctl restart lorg-record`.
 
 <details>
 <summary>Uninstall</summary>
@@ -91,29 +107,30 @@ rm -rf ~/.config/lorg ~/.cache/lorg # the refresh rate and the size of your NVID
 | net | `⏎` owner's details, `d` disconnect, `x` `X` terminate or kill the owner |
 | files | `/` path, `⏎` details, `x` `X` terminate or kill the holder, `r` search again |
 | history | `←` `→` cursor, `[` `]` shorter or longer span, `,` `.` back or forward, `⏎` zoom in, `n` now |
-| details | `←` `→` section, `j` `k` scroll, `x` `X` terminate or kill, `esc` close |
+| details | `←` `→` section, `j` `k` `Home` `End` scroll, `x` `X` terminate or kill, `esc` close |
 
 ## What works where
 
-lorg is developed on Fedora 45 with an AMD CPU, AMD and NVIDIA graphics and NVMe drives. It has also run in Debian, Ubuntu, Arch and Alpine containers, and against simulated Intel, SATA, LUKS and LVM machines. If yours shows something wrong, please open an issue.
+lorg is developed on Fedora 45 with an AMD CPU, AMD and NVIDIA graphics and NVMe drives. It has also run in Debian, Ubuntu, Arch and Alpine containers, and against simulated machines with Intel graphics, two NVIDIA cards, SATA drives, LUKS, LVM and ZFS. If yours shows something wrong, please open an issue.
 
 | | shown | not shown |
 |---|---|---|
-| AMD and NVIDIA GPUs | load, memory, temperature | a second NVIDIA card's own figures |
-| Intel GPUs, nouveau | name, whether in use | load, memory, temperature |
+| AMD and NVIDIA GPUs | load, memory, temperature | |
+| Intel GPUs | load of the programs lorg can see, so of all with `sudo` | memory |
+| nouveau | name, whether in use | load, memory, temperature |
 | NVMe drives | space, speed, SMART health | |
-| SATA, USB, virtual drives | space, speed | health |
-| ZFS pools | | the drives in them |
+| SATA drives | space, speed, health, temperature, hours, bad sectors | data read and written |
+| USB and virtual drives | space, speed | health |
+| ZFS pools | space, on each drive of the pool | which drive holds what |
 
 Known limits:
 
-- The terminal must support truecolor. Its theme doesn't matter, as lorg paints its own dark background.
-- In a window of middling height, **hardware** leaves out the sensors, power or network panel if it doesn't fit.
-- `+` and `-` change the priority of a program's main thread only.
+- The terminal must support truecolor and have a font with braille characters, so the plain Linux console won't do. Its theme doesn't matter, as lorg paints its own dark background.
+- In a window of middling height, **hardware** leaves out the panels that don't fit and names them in the bottom line.
 - Sockets of containers that have their own network don't appear.
-- The screen stands still while a password prompt is open.
+- `+` and `-` leave a thread alone if the program gave it a priority of its own.
 
-Some parts rely on other programs and are missing without them: drive health needs `udisks2` and systemd's `busctl`, cutting connections needs `ss` (iproute2), acting on other users' processes needs `pkexec` with a polkit agent, and GPU names need `hwdata`.
+Some parts rely on other programs and are missing without them: drive health needs `udisks2` and systemd's `busctl`, cutting connections needs `ss` (iproute2), acting on other users' processes needs `pkexec` with a polkit agent, and GPU names need `hwdata` or `pci.ids`.
 
 ## Permissions and privacy
 

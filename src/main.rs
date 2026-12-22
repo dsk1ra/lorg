@@ -12,17 +12,23 @@ use ratatui::{DefaultTerminal, Frame};
 use sample::*;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use theme::*;
 
 const HELP: &str = "lorg: processes, files, sockets, hardware and history in one TUI
 
 usage:
-  lorg          open the monitor (sudo lorg sees and acts on every process)
-  lorg record   record history every 15 s to $LORG_DB (default /var/lib/lorg/history.db)";
+  lorg             open the monitor (sudo lorg sees and acts on every process)
+  lorg record      record history every 15 s to $LORG_DB (default /var/lib/lorg/history.db)
+  lorg --version   show the version";
+
+/// The least columns and rows that every tab still says something useful in.
+const MIN: (u16, u16) = (30, 10);
 
 const TABS: [&str; 5] = ["procs", "net", "files", "hardware", "history"];
 /// The order the header shows the tabs in, and that 1-5 and Tab follow. The code keeps
@@ -35,10 +41,15 @@ const SPANS: [(i64, &str); 6] = [(3600, "1h"), (6 * 3600, "6h"), (86400, "24h"),
 const TICK: Duration = Duration::from_secs(2); // default refresh; < and > change it in 100 ms steps
 const GUTTER: u16 = 12;
 const RING: usize = 600; // graph history: 20 minutes at one sample per tick
-/// rpm at a full fan gauge, until the fan is seen going faster: hwmon gives no fan maximum. Measured flat
-/// out on the G513 in the performance profile, 2026-12-21; another machine's fans start from the larger.
+/// rpm at a full gauge for a fan whose driver gives no maximum, until it is seen going faster. Measured
+/// flat out on the G513 in the performance profile, 2026-12-21; another machine's fans start from the larger.
 fn fan_top(label: &str) -> f64 {
     if label == "cpu_fan" { 5800.0 } else { 6100.0 }
+}
+
+/// Boards number their fans from 1 on each chip, so the chip belongs to the name.
+fn fan_key(x: &Sensor) -> String {
+    format!("{}/{}", x.chip, x.label)
 }
 
 /// (label, reading, warning scale, unit, floor, ceiling or None to fit the data) for one history lane
@@ -79,25 +90,41 @@ fn end_on_signals() {
 }
 
 fn main() {
-    match std::env::args().nth(1).as_deref() {
-        None => {
-            end_on_signals();
-            let mut app = App::new();
-            let mut term = ratatui::init();
-            OURS.store(true, Relaxed);
-            let _ = execute!(std::io::stdout(), EnableBracketedPaste);
-            let r = app.run(&mut term);
-            leave();
-            r.expect("terminal error");
-        }
-        Some("record") => {
-            if let Err(e) = store::record() {
-                eprintln!("lorg record: {e}");
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => {
+            if let Err(e) = monitor() {
+                eprintln!("lorg: {e}");
                 std::process::exit(1);
             }
         }
-        Some(_) => println!("{HELP}"),
+        ["record"] => {
+            if let Err(e) = store::record() {
+                eprintln!("lorg record: {}: {e}", store::path().display());
+                std::process::exit(1);
+            }
+        }
+        ["-V" | "--version"] => println!("lorg {}", env!("CARGO_PKG_VERSION")),
+        ["-h" | "--help"] | ["record", "-h" | "--help"] => println!("{HELP}"),
+        _ => {
+            eprintln!("lorg: no such option: {}\n\n{HELP}", args.join(" "));
+            std::process::exit(2);
+        }
     }
+}
+
+fn monitor() -> std::io::Result<()> {
+    if !std::io::stdout().is_terminal() {
+        return Err(std::io::Error::other("the output is not a terminal"));
+    }
+    end_on_signals();
+    let mut app = App::new();
+    let mut term = ratatui::try_init()?;
+    OURS.store(true, Relaxed);
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    let r = app.run(&mut term);
+    leave();
+    r
 }
 
 enum Action {
@@ -123,7 +150,7 @@ struct Rings {
     tx: VecDeque<f64>,
     gpu: Vec<VecDeque<f64>>,
     disk: HashMap<String, [VecDeque<f64>; 2]>, // read, write
-    fan_top: HashMap<String, f64>,             // rpm at a full gauge, by fan label
+    fans: HashMap<String, (f64, bool)>,        // rpm at a full gauge and whether it was seen turning, by `fan_key`
     apu: VecDeque<f64>,                        // watts
     mem_parts: VecDeque<[f64; 3]>,             // ram held by programs, shared and cache, as fractions
 }
@@ -150,8 +177,8 @@ impl Rings {
         let (t, shared) = (s.mem.1.max(1) as f64, s.shared.min(s.mem.0));
         push(&mut self.mem_parts, [(s.mem.0 - shared) as f64 / t, shared as f64 / t, s.cached.saturating_sub(s.shared) as f64 / t]);
         for x in s.sensors.iter().filter(|x| x.fan) {
-            let top = self.fan_top.entry(x.label.clone()).or_insert_with(|| fan_top(&x.label));
-            *top = top.max(x.value);
+            let fan = self.fans.entry(fan_key(x)).or_insert_with(|| (x.crit.unwrap_or_else(|| fan_top(&x.label)), false));
+            *fan = (fan.0.max(x.value), fan.1 || x.value > 0.0);
         }
         self.gpu.resize_with(s.gpus.len(), VecDeque::new);
         for (q, g) in self.gpu.iter_mut().zip(&s.gpus) {
@@ -235,11 +262,6 @@ fn fit_title(name: &str, mut groups: Vec<(u8, Vec<Span<'static>>)>, w: u16) -> V
     }
 }
 
-/// `s` cut to `w` cells with "…" at the end when longer.
-fn clip(s: &str, w: usize) -> String {
-    if s.chars().count() <= w { s.to_string() } else { s.chars().take(w.saturating_sub(1)).chain(std::iter::once('…')).collect() }
-}
-
 fn hw_panel(name: &str, info: Vec<Span<'static>>) -> Block<'static> {
     panel(name, info).padding(Padding::horizontal(1))
 }
@@ -301,7 +323,14 @@ struct Open {
     tab: usize,
     scroll: u16,
     d: Detail,
+    gone: bool, // it has exited, and `d` is the last that was seen of it
 }
+
+/// The drives, and their error counts at the start of this boot.
+type Drives = (Vec<Disk>, HashMap<String, u64>);
+
+/// A job on a thread of its own, and whether what it did shows in the lists.
+type Job = (mpsc::Receiver<Result<String, String>>, bool);
 
 #[derive(Default)]
 struct App {
@@ -330,9 +359,12 @@ struct App {
     file_view: Vec<Entry>,
     mounts: Vec<(String, String, String)>,
     disks: Vec<Disk>,
-    disks_at: Option<Instant>,
+    disks_at: Option<Instant>,                // when they were last asked for
+    disks_rx: Option<mpsc::Receiver<Drives>>, // the answer, while it is awaited
+    disks_in: bool,                           // one has come
     err_base: HashMap<String, u64>, // error log counts at the start of this boot, by drive
     hist: Option<rusqlite::Connection>,
+    hist_err: Option<String>, // why the history cannot be read
     span: usize,
     end: i64,
     live: bool,
@@ -344,6 +376,9 @@ struct App {
     confirm: Option<(String, String, Action)>, // the question, a short one for narrow screens, what yes does
     msg: String,
     err: bool,
+    job: Option<Job>,      // an action that may be waiting for a password
+    small: bool,           // the window is under MIN, so nothing but the message about it shows
+    left_out: Vec<String>, // what the hardware tab has no room for
     last: Option<Instant>,
     every: Duration,
     hist_at: Option<Instant>,
@@ -373,12 +408,19 @@ impl App {
             if self.animating {
                 wait = wait.min(Duration::from_millis(70)); // a scrolling path redraws between samples
             }
+            if self.job.is_some() || self.disks_rx.is_some() {
+                wait = wait.min(Duration::from_millis(200));
+            }
             if event::poll(wait)? {
                 match event::read()? {
                     Event::Key(k) if k.kind == KeyEventKind::Press => self.key(k),
-                    Event::Paste(s) if self.typing => self.paste(&s),
+                    Event::Paste(s) if self.typing && !self.small => self.paste(&s),
                     _ => {}
                 }
+            }
+            self.finish(Duration::ZERO);
+            if self.disks_rx.is_some() {
+                self.load_disks();
             }
             if self.last.is_none_or(|t| t.elapsed() >= self.every) {
                 self.tick();
@@ -394,6 +436,9 @@ impl App {
         self.rings.add(&sys);
         self.sys = sys;
         self.procs = procs;
+        for p in &self.procs {
+            self.users.entry(p.uid).or_insert_with(|| user_name(p.uid));
+        }
         if self.tab == 1 || self.detail.is_some() {
             self.load_conns();
         }
@@ -401,6 +446,7 @@ impl App {
             match detail(o.pid, &self.users) {
                 Some(d) if d.start == o.d.start => o.d = d,
                 _ => {
+                    o.gone = true;
                     self.msg = format!("{} has exited", o.pid);
                     self.err = true;
                 }
@@ -410,8 +456,10 @@ impl App {
             self.load_disks();
         }
         // the recorder writes every 15 s, so fast refresh needs no faster database reads
-        if self.tab == 4 && self.live && self.hist_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
-            self.end = store::now();
+        if self.tab == 4 && (self.hist_err.is_some() || self.live && self.hist_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))) {
+            if self.live {
+                self.end = store::now();
+            }
             self.load_hist();
             self.hist_at = Some(Instant::now());
         }
@@ -500,11 +548,11 @@ impl App {
 
     fn rebuild(&mut self, net: Option<String>) {
         let f = self.filter[0].to_lowercase();
+        let has = |s: &str| s.to_lowercase().contains(&f);
         let mut idx: Vec<usize> = (0..self.procs.len())
             .filter(|&i| {
                 let p = &self.procs[i];
-                (self.kthreads || !(p.pid == 2 || p.ppid == 2))
-                    && (f.is_empty() || p.name.to_lowercase().contains(&f) || p.pid.to_string() == f || self.user(p.uid) == f)
+                (self.kthreads || !p.kthread) && (f.is_empty() || has(&p.name) || has(&p.label) || has(&p.args) || p.pid.to_string() == f || self.user(p.uid) == f)
             })
             .collect();
         idx.sort_by(|&a, &b| self.cmp(&self.procs[a], &self.procs[b]));
@@ -568,12 +616,22 @@ impl App {
         (from + i as i64 * span / n, from + (i as i64 + 1) * span / n)
     }
 
-    /// SMART from udisks, at most every 30 s: it changes slowly and costs a few bus calls.
+    /// SMART from udisks, at most every 30 s: it changes slowly and costs a few bus calls. Asked on a thread,
+    /// as udisks can take seconds; it mostly takes less than the wait here, so that the first frame has them.
     fn load_disks(&mut self) {
-        if self.disks_at.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
-            self.disks = smart();
-            self.err_base = store::boot_errs();
+        if self.disks_rx.is_none() && self.disks_at.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || tx.send((smart(), store::boot_errs())));
+            self.disks_rx = Some(rx);
             self.disks_at = Some(Instant::now());
+        }
+        if let Some(rx) = &self.disks_rx {
+            let first = self.disks_at.is_some_and(|t| t.elapsed() < Duration::from_millis(10)) && !self.disks_in;
+            match rx.recv_timeout(Duration::from_millis(if first { 500 } else { 0 })) {
+                Ok((d, e)) => (self.disks, self.err_base, self.disks_in, self.disks_rx) = (d, e, true, None),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => self.disks_rx = None,
+            }
         }
         for d in &mut self.disks {
             d.space = space(&d.blocks);
@@ -582,7 +640,7 @@ impl App {
 
     fn load_hist(&mut self) {
         if self.hist.is_none() {
-            self.hist = store::open();
+            (self.hist, self.hist_err) = store::open().map_or_else(|e| (None, Some(e.to_string())), |db| (db, None));
         }
         if self.hist_n == 0 {
             return; // chart width not known until the first draw
@@ -591,7 +649,14 @@ impl App {
         self.cursor = self.cursor.min(n - 1);
         if let Some(db) = &self.hist {
             let span = SPANS[self.span].0;
-            self.series = store::series(db, self.end - span, self.end, n);
+            match store::series(db, self.end - span, self.end, n) {
+                Ok(s) => (self.series, self.hist_err) = (s, None),
+                Err(e) => {
+                    self.hist_err = Some(e.to_string());
+                    self.hist = None; // opened anew next time: the file may have been replaced by then
+                    return;
+                }
+            }
         }
         self.load_top();
     }
@@ -620,6 +685,11 @@ impl App {
         self.msg.clear();
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             self.quit = true;
+            return;
+        }
+        // a question that cannot be seen must not be answered, nor a list moved
+        if self.small {
+            self.quit = k.code == KeyCode::Char('q');
             return;
         }
         // no other key is held with these: ctrl-x is not x, and must not ask to kill
@@ -798,6 +868,8 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => o.scroll = o.scroll.saturating_add(1),
             KeyCode::PageUp => o.scroll = o.scroll.saturating_sub(20),
             KeyCode::PageDown => o.scroll = o.scroll.saturating_add(20),
+            KeyCode::Home => o.scroll = 0,
+            KeyCode::End => o.scroll = u16::MAX, // drawing stops it at the last page
             KeyCode::Char('x') => self.ask_signal_pid(pid, libc::SIGTERM),
             KeyCode::Char('X') => self.ask_signal_pid(pid, libc::SIGKILL),
             _ => {}
@@ -832,9 +904,8 @@ impl App {
                     return;
                 }
                 if let Some(p) = self.proc_sel().and_then(|pid| self.procs.iter().find(|p| p.pid == pid)) {
-                    let nice = (p.nice + if c == '-' { -1 } else { 1 }).clamp(-20, 19);
-                    let pid = p.pid;
-                    self.say(renice(pid, nice).map(|()| format!("{pid} now runs at nice {nice}")));
+                    let (pid, start, by) = (p.pid, p.start, if c == '-' { -1 } else { 1 });
+                    self.start(false, move || renice(pid, start, by).map(|n| format!("{pid} now runs at nice {n}")));
                 }
                 return;
             }
@@ -907,7 +978,7 @@ impl App {
     fn open(&mut self, pid: i32) {
         match detail(pid, &self.users) {
             Some(d) => {
-                self.detail = Some(Open { pid, tab: 0, scroll: 0, d });
+                self.detail = Some(Open { pid, tab: 0, scroll: 0, d, gone: false });
                 self.load_conns(); // the details header counts this process's sockets
             }
             None => self.say(Err(format!("{pid} is gone"))),
@@ -935,22 +1006,49 @@ impl App {
     }
 
     fn apply(&mut self, a: Action) {
-        let r = match a {
-            Action::Signal(pid, start, sig) => signal(pid, start, sig).map(|()| format!("signal {sig} sent to {pid}")),
-            Action::Disconnect(c) => disconnect(&c),
-        };
-        std::thread::sleep(Duration::from_millis(150));
-        self.tick();
-        if self.tab == 2 && !self.path.is_empty() {
-            self.find();
+        self.start(true, move || {
+            let r = match a {
+                Action::Signal(pid, start, sig) => signal(pid, start, sig).map(|()| format!("signal {sig} sent to {pid}")),
+                Action::Disconnect(c) => disconnect(&c),
+            };
+            std::thread::sleep(Duration::from_millis(150)); // for the process or socket to be gone from the lists
+            r
+        });
+    }
+
+    /// Run an action on its own thread: it may ask for a password, and the screen lives on meanwhile.
+    fn start(&mut self, shows: bool, f: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        if self.job.is_some() {
+            return self.say(Err("the last action still waits for a password".into()));
         }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(f()));
+        self.job = Some((rx, shows));
+        self.finish(Duration::from_millis(400)); // most need no password and are done by then
+    }
+
+    /// Report the running action if it ends within `wait`.
+    fn finish(&mut self, wait: Duration) {
+        let Some((rx, shows)) = &self.job else { return };
+        let r = match rx.recv_timeout(wait) {
+            Ok(r) => r,
+            Err(mpsc::RecvTimeoutError::Timeout) => return,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("the action failed".into()),
+        };
+        if *shows {
+            self.tick();
+            if self.tab == 2 && !self.path.is_empty() && !self.typing {
+                self.find();
+            }
+        }
+        self.job = None;
         self.say(r);
     }
 
     fn find(&mut self) {
-        let p = match self.path.strip_prefix("~/") {
-            Some(rest) => format!("{}/{rest}", std::env::var("HOME").unwrap_or_default()),
-            None => self.path.clone(),
+        let p = match self.path.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", std::env::var("HOME").unwrap_or_default()),
+            _ => self.path.clone(),
         };
         // show the real path: ~, // and symlinks resolved, the way holders are reported
         if let Ok(c) = std::fs::canonicalize(&p) {
@@ -976,6 +1074,11 @@ impl App {
     // ---- drawing ----------------------------------------------------------
 
     fn draw(&mut self, f: &mut Frame) {
+        self.small = f.area().width < MIN.0 || f.area().height < MIN.1;
+        if self.small {
+            too_small(f);
+            return ground(f.buffer_mut());
+        }
         let [head, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(f.area());
         self.draw_head(f, head.inner(Margin { horizontal: 1, vertical: 0 }));
         // details sit beside the list when there is room, over it when not
@@ -997,7 +1100,10 @@ impl App {
             }
         }
         if let Some(s) = side {
-            self.draw_detail(f, s);
+            let at = self.draw_detail(f, s);
+            if let Some(o) = &mut self.detail {
+                o.scroll = at;
+            }
         }
         let edge = Rect { x: body.x + 2, y: body.bottom().saturating_sub(1), width: body.width.saturating_sub(4), height: 1 };
         // key hints and prompts ride on the bottom border instead of taking a row
@@ -1039,7 +1145,7 @@ impl App {
             tabs.push(Span::styled(SUP[i], faded()));
             // the padding inside each tab is the only gap between tabs
             tabs.push(if n == self.tab {
-                Span::styled(format!(" {t} "), bold().fg(YOU).bg(BAND))
+                Span::styled(if no_color() { format!("[{t}]") } else { format!(" {t} ") }, bold().fg(YOU).bg(BAND))
             } else {
                 Span::styled(if short { "  ".to_string() } else { format!(" {t} ") }, faded())
             });
@@ -1078,6 +1184,11 @@ impl App {
             let (g, c) = if self.err { ("✗ ", BAD) } else { ("● ", OK) };
             return Line::from(vec![Span::styled(g, Style::new().fg(c)), Span::raw(clip(&self.msg, room.saturating_sub(2)))]);
         }
+        if self.job.is_some() {
+            return Line::from(vec![Span::styled("◍ ", Style::new().fg(WARM)), Span::raw(clip("waiting for the password dialog", room.saturating_sub(2)))]);
+        }
+        let left_out = self.left_out.join(", ");
+        let no_room = [("no room for", left_out.as_str())];
         let k: &[(&str, &str)] = if self.detail.is_some() {
             &[("←→", "section"), ("j/k", "scroll"), ("x", "term"), ("X", "kill"), ("esc", "close")]
         } else {
@@ -1086,7 +1197,8 @@ impl App {
                 1 => &[("⏎", "details"), ("d", "disconnect"), ("x", "kill owner"), ("/", "filter")],
                 2 if self.path.is_empty() => &[("⏎", "check this mount"), ("/", "type a path")],
                 2 => &[("/", "path"), ("⏎", "details"), ("x", "term"), ("r", "rescan")],
-                3 => &[],
+                3 if left_out.is_empty() => &[],
+                3 => &no_room,
                 _ => &[("←→", "cursor"), ("[ ]", "span"), ("⏎", "zoom in"), ("n", "now")],
             }
         };
@@ -1131,7 +1243,7 @@ impl App {
 
         // columns drop by priority when narrow, so the name and its command line keep 24 cells; then
         // memory (or cpu, when sorted by memory) so the name still keeps 12. The sorted one stays.
-        const W: [u16; 8] = [7, 8, 5, 6, 7, 7, 4, 6];
+        const W: [u16; 8] = [7, 8, 5, 6, 7, 8, 5, 6];
         let mut show = [true; 8];
         let last = if self.sort == 3 { 2 } else { 3 };
         for (drop, need) in [(7, 24), (5, 24), (4, 24), (1, 24), (6, 24), (last, 12)] {
@@ -1158,18 +1270,20 @@ impl App {
                 let state = match p.state {
                     'R' => Span::raw("●"),
                     'D' => Span::styled("◍", Style::new().fg(WARM)),
-                    'T' | 't' => Span::styled("\u{f04c}", Style::new().fg(WARM)),
+                    'T' | 't' => Span::styled("‖", Style::new().fg(WARM)),
                     'Z' => Span::styled("z", Style::new().fg(BAD)),
                     _ => Span::raw(" "),
                 };
+                // another user's I/O is not known, which is not the same as none
+                let io_cell = |v: f64| num(if p.hidden { vec![Span::styled("–", faded())] } else { nz(v > 0.0, bytes(v, heat(v, IO))) });
                 let user = if p.uid == self.me { String::new() } else { self.user(p.uid).to_string() };
                 let cells = [
                     Cell::from(Span::styled(p.pid.to_string(), faded())),
                     Cell::from(Span::styled(user, faded())),
                     num(nz(p.cpu as f64 >= 0.05, vec![Span::styled(format!("{:.1}", p.cpu), heat(p.cpu as f64, CPU))])),
                     num(bytes(p.rss as f64, heat(p.rss as f64 / total * 100.0, MEM))),
-                    num(nz(p.io_r > 0.0, bytes(p.io_r, heat(p.io_r, IO)))),
-                    num(nz(p.io_w > 0.0, bytes(p.io_w, heat(p.io_w, IO)))),
+                    io_cell(p.io_r),
+                    io_cell(p.io_w),
                     num(nz(p.gpu >= 0.5, vec![Span::styled(format!("{:.0}", p.gpu), heat(p.gpu as f64, GPU))])),
                     num(nz(p.vram > 0, bytes(p.vram as f64, heat(p.vram as f64, VRAM)))),
                 ];
@@ -1342,33 +1456,40 @@ impl App {
         let net_h = 8; // three rows a direction
         // no room for the cpu, the cards, memory and the drives: a row for everything says more than two panels
         if area.height < if wide { top_h.max(mem_h + disk_h) } else { top_h + mem_h + disk_h } {
-            return self.hw_rows(f, area);
+            self.left_out = self.hw_rows(f, area);
+            return;
+        }
+        // under the cpu and the cards, or beside them when wide, the rest in order while they fit, network
+        // last with up to three rows a direction
+        let mut left = if wide { area.height } else { area.height - top_h };
+        let mut left_out = Vec::new();
+        let mut h = [mem_h, disk_h, sens_h, pow_h, 0];
+        for (x, name) in h.iter_mut().zip(["memory", "storage", "sensors", "power"]) {
+            if *x <= left {
+                left -= *x;
+            } else {
+                *x = 0;
+                left_out.push(name.to_string());
+            }
+        }
+        if left >= 4 {
+            h[4] = left.min(net_h);
+            left -= h[4];
+        } else {
+            left_out.push("network".into());
         }
         let [top, mem, disk, sens, pow, net] = if wide {
-            // the half-width order wrapped into two columns: cpu and gpus down the left, the rest down
-            // the right, where memory grows into what the others leave
-            let [l, r] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(area);
             // a quarter of the spare to the power graph, the rest to memory
-            let spare = r.height.saturating_sub(mem_h + disk_h + sens_h + pow_h + net_h);
-            let pow_h = if pow_h > 0 { pow_h + spare / 4 } else { 0 };
-            let [m, d, e, g, n] = Layout::vertical([Constraint::Min(mem_h), Constraint::Length(disk_h), Constraint::Length(sens_h), Constraint::Length(pow_h), Constraint::Length(net_h)]).areas(r);
+            let pow = if h[3] > 0 { left / 4 } else { 0 };
+            h[3] += pow;
+            h[0] += left - pow;
+            let [l, r] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(area);
+            let [m, d, e, g, n] = Layout::vertical(h.map(Constraint::Length)).areas(r);
             [l, m, d, e, g, n]
         } else {
-            // cpu and gpus first with the per-core rows, then the rest in order while they fit, network
-            // last at the bottom with up to three rows a direction; leftover space goes back to the cpu
-            // and gpu graphs
-            let mut left = area.height.saturating_sub(top_h);
-            let mut h = [0, mem_h, disk_h, sens_h, pow_h, 0];
-            for x in &mut h[1..5] {
-                if *x <= left {
-                    left -= *x;
-                } else {
-                    *x = 0;
-                }
-            }
-            h[5] = if left >= 4 { left.min(net_h) } else { 0 };
-            h[0] = top_h + left - h[5];
-            Layout::vertical(h.map(Constraint::Length)).areas(area)
+            // leftover space goes back to the cpu and gpu graphs
+            let [m, d, e, g, n] = h;
+            Layout::vertical([top_h + left, m, d, e, g, n].map(Constraint::Length)).areas(area)
         };
         let (cpu, gpus) = if narrow {
             // the cpu keeps half of what the cards' minimum leaves, the cards share the other half
@@ -1405,11 +1526,22 @@ impl App {
             tall_rate(f, a, "↓", &self.rings.rx, s.net.0, s.net_total.0, false);
             tall_rate(f, c, "↑", &self.rings.tx, s.net.1, s.net_total.1, true);
         }
+        self.left_out = left_out;
+    }
+
+    /// The fans, less a board's empty headers: past two, one that has not turned while we look is that.
+    fn fans(&self) -> Vec<&Sensor> {
+        let mut fans: Vec<&Sensor> = self.sys.sensors.iter().filter(|x| x.fan).collect();
+        if fans.len() > 2 {
+            fans.retain(|x| self.rings.fans.get(&fan_key(x)).is_some_and(|f| f.1));
+        }
+        fans
     }
 
     /// The whole machine a row at a time, for a small window or more cores than fit. The most needed come
     /// first, as a short window cuts the last ones; a taller one gives its spare rows to the cpu graph.
-    fn hw_rows(&self, f: &mut Frame, area: Rect) {
+    /// Too short for a graph but wide, it has the cpu on its left half and the rest on the right. Returns what was cut.
+    fn hw_rows(&self, f: &mut Frame, area: Rect) -> Vec<String> {
         let s = &self.sys;
         let model = self.sampler.as_ref().map(|x| x.model.as_str()).filter(|m| !m.is_empty()).unwrap_or("cpu");
         let name = clip(model, area.width.saturating_sub(6) as usize);
@@ -1422,6 +1554,10 @@ impl App {
         let b = hw_panel(&name, info);
         let inner = b.inner(area);
         f.render_widget(b, area);
+        let shown: Vec<&Disk> = self.disks.iter().filter(|d| d.space.is_some() || d.failing() || d.worn()).collect();
+        let n = 3 + s.gpus.len() + shown.len() + s.power.bat.is_some() as usize + (s.swap.0 > 0) as usize + !self.fans().is_empty() as usize;
+        let two = inner.width >= 88 && (inner.height as usize) < n + 4;
+        let width = if two { (inner.width - 2) / 2 } else { inner.width };
 
         // the controllers' names are the longest labels: "nvme0", "mmcblk0"
         let lw = self.disks.iter().map(|d| d.ctrl.len()).max().unwrap_or(0).clamp(4, 7) + 1;
@@ -1430,7 +1566,7 @@ impl App {
         // a gauge, its percentage and one more fact, in the same columns on every row
         let gauge = |l: &str, v: f64, near: f64, style: Style, end: Span<'static>| {
             let mut r = vec![label(l)];
-            r.extend(bar(v, (inner.width as usize).saturating_sub(lw + 5 + 8), style));
+            r.extend(bar(v, (width as usize).saturating_sub(lw + 5 + 8), style));
             r.push(Span::styled(format!("{:>5}", format!("{:.0}%", v * 100.0)), bold().patch(level(near))));
             r.push(Span::raw(" ".repeat(8usize.saturating_sub(end.width()))));
             r.push(end);
@@ -1445,13 +1581,13 @@ impl App {
                 None => Line::from([vec![label(g.kind)], gpu_state(g.state)].concat()),
             });
         }
-        for d in self.disks.iter().filter(|d| d.space.is_some() || d.failing() || d.worn()) {
+        for d in shown {
             let end = if d.failing() {
                 Span::styled("failing", bold().fg(BAD))
             } else if d.worn() {
                 Span::styled("▲ check", bold().fg(WARM))
             } else {
-                deg(s.sensors.iter().find(|x| x.chip == d.ctrl && x.label == "Composite").map(|x| x.value), 80.0)
+                deg(self.disk_temp(d), 80.0)
             };
             rows.push(match d.space {
                 Some((u, free, _)) => gauge(&d.ctrl, of((u, u + free)), of((u, u + free)), Style::new(), end),
@@ -1468,15 +1604,23 @@ impl App {
         if s.swap.0 > 0 {
             rows.push(gauge("swap", of(s.swap), of(s.swap), Style::new(), Span::raw(human(s.swap.0 as f64))));
         }
-        let fans: Vec<String> = s.sensors.iter().filter(|x| x.fan).map(|x| format!("{:.0}", x.value)).collect();
+        let fans: Vec<String> = self.fans().iter().map(|x| format!("{:.0}", x.value)).collect();
         if !fans.is_empty() {
             rows.push(Line::from(vec![label("fans"), Span::raw(fans.join("  ")), Span::styled(" rpm", faded())]));
         }
+        let h = inner.height as usize;
+        let cut = rows.iter().skip(if two { 2 * h } else { h }).map(|r| r.spans[0].content.trim().to_string()).collect();
+        if two {
+            // what the right half cannot hold goes under the cpu
+            let right = rows.split_off((rows.len() - 1).saturating_sub(h) + 1);
+            f.render_widget(Paragraph::new(right), Rect { x: inner.right() - width, width, ..inner });
+        }
         let spare = inner.height.saturating_sub(rows.len() as u16);
         if spare > 0 {
-            rows.splice(1..1, graph(&self.rings.cpu, 1.0, inner.width, spare, grad));
+            rows.splice(1..1, graph(&self.rings.cpu, 1.0, width, spare, grad));
         }
-        f.render_widget(Paragraph::new(rows), inner);
+        f.render_widget(Paragraph::new(rows), Rect { width, ..inner });
+        cut
     }
 
     /// The platform profile and the supply in the title, the battery as a gauge with its time and wear,
@@ -1609,7 +1753,8 @@ impl App {
                 // name and load on the bottom row, where the graph starts, so a low load sits beside its name
                 for j in 0..k as usize {
                     let base = j + 1 == k as usize;
-                    let mut l = vec![Span::styled(if base { format!("C{i:<3}") } else { " ".repeat(4) }, faded())];
+                    let id = s.core_ids.get(i).unwrap_or(&i);
+                    let mut l = vec![Span::styled(if base { format!("C{id:<3}") } else { " ".repeat(4) }, faded())];
                     if let Some(row) = g.as_ref().and_then(|g| g.get(j)) {
                         l.extend(row.spans.iter().cloned());
                     }
@@ -1647,7 +1792,7 @@ impl App {
             }
         }
         let mut lines = vec![Line::from(l)];
-        if let Some((u, t)) = g.vram {
+        if let Some((u, t)) = g.vram.filter(|&v| v != (0, 0)) {
             // used is padded to its widest ("1023.9M") so the gauge keeps its length as it ticks
             let mut v = vec![Span::raw(" ".repeat(8usize.saturating_sub(human(u as f64).len())))];
             v.extend(bytes(u as f64, Style::new()));
@@ -1727,7 +1872,7 @@ impl App {
                 l.push(Span::styled("━".repeat(e - end), Style::new().fg(c)));
                 end = e;
             }
-            l.push(Span::styled("━".repeat(bw - end), Style::new().fg(TRACK)));
+            l.push(Span::styled("─".repeat(bw - end), Style::new().fg(TRACK)));
             l.push(Span::raw(" ".repeat(pad)));
             l.extend(v);
             if side {
@@ -1737,6 +1882,12 @@ impl App {
             lines.push(Line::from(l));
         }
         lines
+    }
+
+    /// °C from the NVMe sensor, else what udisks last read from the drive.
+    fn disk_temp(&self, d: &Disk) -> Option<f64> {
+        let live = self.sys.sensors.iter().find(|s| s.chip == d.ctrl && s.label == "Composite").map(|s| s.value);
+        live.or_else(|| d.a.get("temperature").map(|&k| k as f64 - 273.0).filter(|&t| t > 0.0))
     }
 
     fn disk_panel(&self, f: &mut Frame, area: Rect) {
@@ -1752,7 +1903,7 @@ impl App {
     fn disk_lines(&self, w: u16) -> Vec<Line<'static>> {
         let w = w as usize;
         if self.disks.is_empty() {
-            return vec![Line::styled("no drives found", faded())];
+            return vec![Line::styled(if self.disks_in { "no drives found" } else { "asking udisks about the drives" }, faded())];
         }
         let k = |c: u64| c as f64 - 273.0;
         let narrow = w + 4 < NARROW as usize;
@@ -1775,10 +1926,10 @@ impl App {
             } else {
                 Span::styled("● healthy", Style::new().fg(OK))
             }];
-            if let Some(t) = self.sys.sensors.iter().find(|s| s.chip == d.ctrl && s.label == "Composite").map(|s| s.value) {
-                let warn = Some(k(d.get("wctemp"))).filter(|&w| w > 0.0).unwrap_or(80.0);
-                right.push(Span::styled(format!("   {t:.0}°C"), bold().patch(level(t / warn))));
-                right.push(Span::styled(format!(" max {warn:.0}°C"), faded()));
+            if let Some(t) = self.disk_temp(d) {
+                let rated = Some(k(d.get("wctemp"))).filter(|&w| w > 0.0);
+                right.push(Span::styled(format!("   {t:.0}°C"), bold().patch(level(t / rated.unwrap_or(80.0)))));
+                right.extend(rated.map(|w| Span::styled(format!(" max {w:.0}°C"), faded())));
             }
             let width = |r: &[Span]| left.iter().chain(r).map(Span::width).sum::<usize>();
             if width(&right) + 2 > w && right.len() == 3 {
@@ -1835,7 +1986,9 @@ impl App {
             // lifetime: label/value cells, as many per row as fit
             let hours = d.hours.map_or("–".to_string(), thousands);
             let size = |b: u64| human(b as f64);
-            let cells: [(&str, String, Style); 6] = [
+            // SATA drives keep only these two
+            let sata = [("hours on", hours.clone(), Style::new()), ("bad sectors", thousands(d.get("media_errors")), if d.worn() { Style::new().fg(WARM) } else { Style::new() })];
+            let nvme = || [
                 ("read total", size(d.get("total_data_read")), Style::new()),
                 ("written total", size(d.get("total_data_written")), Style::new()),
                 ("hours on", hours, Style::new()),
@@ -1852,6 +2005,7 @@ impl App {
                 },
             ];
             // one to a row they would outgrow the panel: the health verdict above already sums them up
+            let cells = if d.a.contains_key("total_data_read") { nvme().to_vec() } else { sata.to_vec() };
             let rows = cell_rows(&cells, w);
             if rows.len() < cells.len() {
                 lines.extend(rows);
@@ -1876,11 +2030,11 @@ impl App {
             .map(|x| {
                 let twins = temps.iter().filter(|y| chip_name(&y.chip) == chip_name(&x.chip)).count();
                 let nth = seen.entry(chip_name(&x.chip)).and_modify(|n| *n += 1).or_insert(1);
-                let label = if !x.label.starts_with("temp") { format!("{} {}", chip_name(&x.chip), x.label) } else if twins > 1 { format!("{} {nth}", chip_name(&x.chip)) } else { chip_name(&x.chip).to_string() };
+                let label = if !x.label.starts_with("temp") { format!("{} {}", chip_name(&x.chip), x.label.replace("Package id", "pkg")) } else if twins > 1 { format!("{} {nth}", chip_name(&x.chip)) } else { chip_name(&x.chip).to_string() };
                 (label, *x)
             })
             .collect();
-        let fans: Vec<&Sensor> = s.sensors.iter().filter(|x| x.fan).collect();
+        let fans = self.fans();
         let (t, n) = (temps.len(), fans.len());
         // narrow, two columns of air, then "55°" without the C when two cells would not fit side by side
         let compact = w + 4 < NARROW as usize;
@@ -1915,7 +2069,7 @@ impl App {
         for (i, x) in fans.iter().enumerate() {
             let v = if x.value > 0.0 { format!("{:.0} rpm", x.value) } else { "stopped".into() };
             let mut l = vec![Span::styled(format!("{:<fl$}", x.label.replace('_', " ")), faded())];
-            l.extend(bar(x.value / self.rings.fan_top.get(&x.label).copied().unwrap_or_else(|| fan_top(&x.label)), fw.saturating_sub(fl + 9), Style::new()));
+            l.extend(bar(x.value / self.rings.fans.get(&fan_key(x)).map_or_else(|| fan_top(&x.label), |f| f.0), fw.saturating_sub(fl + 9), Style::new()));
             l.push(Span::raw(format!("{v:>9}")));
             match lines.get_mut(at + i) {
                 Some(row) => row.extend(l),
@@ -1926,15 +2080,31 @@ impl App {
     }
 
     fn draw_hist(&mut self, f: &mut Frame, area: Rect) {
-        // less than this cannot hold the time under the cursor, or a lane over the axis
-        if area.width < 24 || area.height < 8 {
-            f.render_widget(Paragraph::new(Line::styled("too small for the chart", faded())).wrap(Wrap { trim: true }), area);
-            return;
-        }
-        let n = (area.width.saturating_sub(GUTTER + 2) as usize).max(10);
+        // the programs under the chart, or beside it where a wide window is too short for both
+        let [upper, lower] = if area.height < 16 && area.width >= 120 {
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(60)]).areas(area)
+        } else {
+            Layout::vertical([Constraint::Percentage(62), Constraint::Fill(1)]).areas(area)
+        };
+        let n = (upper.width.saturating_sub(GUTTER + 2) as usize).max(10);
         if n != self.hist_n {
+            // resized: stay on the time under the cursor, not on its column, unless that is the newest
+            let t = (self.hist_n > 0 && self.cursor < self.hist_n - 1).then(|| self.bucket(self.cursor)).map(|(a, b)| (a + b) / 2);
+            let span = SPANS[self.span].0;
             self.hist_n = n;
+            self.cursor = t.map_or(usize::MAX, |t| ((t - (self.end - span)) * n as i64 / span).clamp(0, n as i64 - 1) as usize);
             self.load_hist();
+        }
+        if let Some(e) = &self.hist_err {
+            let p = store::path().display().to_string();
+            let e = if e.contains(&p) { e.clone() } else { format!("{p}: {e}") };
+            let broken = e.contains("not a database") || e.contains("malformed");
+            let mut t = vec![Line::styled("the history cannot be read", bold()), Line::default(), Line::styled(e, faded())];
+            if broken {
+                t.push(Line::styled("to start a new one, move that file away and run: sudo systemctl restart lorg-record", faded()));
+            }
+            f.render_widget(Paragraph::new(t).centered().wrap(Wrap { trim: true }), center(area, 9, 100));
+            return;
         }
         if self.hist.is_none() {
             let t = Text::from(vec![
@@ -1946,10 +2116,12 @@ impl App {
                 Line::raw("sudo install -Dm644 lorg-record.service /etc/systemd/system/"),
                 Line::raw("sudo systemctl enable --now lorg-record"),
             ]);
-            f.render_widget(Paragraph::new(t).centered(), center(area, 7, 100));
+            let p = Paragraph::new(t).centered().wrap(Wrap { trim: true });
+            let short = || Paragraph::new("no history yet: the recorder has not run. The README says how to install it").centered().wrap(Wrap { trim: true });
+            let p = if p.line_count(area.width.min(100)) > area.height as usize { short() } else { p };
+            f.render_widget(&p, center(area, p.line_count(area.width.min(100)) as u16, 100));
             return;
         }
-        let [upper, lower] = Layout::vertical([Constraint::Percentage(62), Constraint::Fill(1)]).areas(area);
         // span picker, then live or paused, in the panel's top edge
         let mut l = Vec::new();
         for (i, (_, label)) in SPANS.iter().enumerate() {
@@ -1957,7 +2129,7 @@ impl App {
             l.push(Span::raw(" "));
         }
         l.push(Span::raw("  "));
-        let state = if self.live { vec![Span::styled("● ", Style::new().fg(YOU)), Span::raw("live")] } else { vec![Span::styled("\u{f04c} paused", faded())] };
+        let state = if self.live { vec![Span::styled("● ", Style::new().fg(YOU)), Span::raw("live")] } else { vec![Span::styled("‖ paused", faded())] };
         l.extend(state.clone());
         if !fits("history", &l, upper.width) {
             // short of room only the chosen span shows; [ ] still step through the others
@@ -2011,16 +2183,14 @@ impl App {
             let s = Rect { height: s.height.saturating_sub(1), ..s };
             f.render_widget(Line::styled("─".repeat(base.width as usize), Style::new().fg(TRACK)), base);
             f.render_widget(Sparkline::default().data(bars).max(1000).absent_value_symbol(" "), s);
-            // shade each row by the real value it stands for, so the gradient rises with height
-            // and a lane zoomed to 0-5 % stays quiet teal instead of looking busy
+            // shade each row by the real value it stands for, the end of a bar by its own, so the gradient
+            // rises with height and a lane zoomed to 0-5 % stays quiet teal instead of looking busy
             let x = s.x + self.cursor as u16;
-            for y in s.top()..s.bottom() {
-                let c = load((hi - lo) * (s.bottom() - y) as f64 / s.height as f64 / (lim - lo));
-                for cx in s.left()..s.right() {
-                    let cell = &mut f.buffer_mut()[(cx, y)];
-                    if cx != x && cell.symbol() != " " {
-                        cell.set_fg(c);
-                    }
+            for (cx, p) in (s.left()..s.right()).zip(&self.series) {
+                let Some(v) = p.as_ref().map(get).filter(|_| cx != x) else { continue };
+                for y in s.top()..s.bottom() {
+                    let row = (hi - lo) * (s.bottom() - y) as f64 / s.height as f64;
+                    f.buffer_mut()[(cx, y)].set_fg(load(row.min(v - lo) / (lim - lo)));
                 }
             }
             if x < s.right() {
@@ -2035,21 +2205,23 @@ impl App {
 
         // time axis, with the cursor's time under the cursor
         let span = SPANS[self.span].0;
-        let fmt = if span < 86400 { "%H:%M" } else if span == 86400 { "%a %H:%M" } else { "%a %d" };
+        let fmt = if span < 86400 { "%H:%M" } else if span == 86400 { "%a %H:%M" } else if span <= 7 * 86400 { "%a %d" } else { "%d %b" };
         let ax = Rect { x: axis.x + GUTTER, width: axis.width.saturating_sub(GUTTER), height: 1, ..axis };
         let from = self.end - span;
         let buf = f.buffer_mut();
         let (c0, c1) = self.bucket(self.cursor);
-        let cur = fmt_time((c0 + c1) / 2, if span < 86400 { "%H:%M:%S" } else { "%a %H:%M" });
+        let cur = fmt_time((c0 + c1) / 2, if span < 86400 { "%H:%M:%S" } else if span == 86400 { "%a %H:%M" } else { "%d %b %H:%M" });
         let cw = cur.chars().count() as u16;
         let cx = (ax.x + self.cursor as u16).saturating_sub(cw / 2).clamp(ax.x, ax.right().saturating_sub(cw));
-        // edges plus three ticks between, skipping any the cursor's label would cover
+        // edges plus three ticks between, skipping any the cursor's label or the one before would touch
+        let mut free = ax.x;
         for q in 0..=4u16 {
             let t = fmt_time(from + span * q as i64 / 4, fmt);
             let tw = t.chars().count() as u16;
             let x = (ax.x + ax.width * q / 4).saturating_sub(tw * q / 4).min(ax.right().saturating_sub(tw));
-            if x + tw + 2 <= cx || x >= cx + cw + 2 {
+            if x >= free && (x + tw + 2 <= cx || x >= cx + cw + 2) {
                 buf.set_string(x, ax.y, &t, faded());
+                free = x + tw + 2;
             }
         }
         buf.set_string(cx, ax.y, &cur, bold().fg(YOU));
@@ -2105,11 +2277,12 @@ impl App {
         f.render_stateful_widget(selectable(t), table, &mut self.sel[4]);
     }
 
-    fn draw_detail(&self, f: &mut Frame, area: Rect) {
-        let Some(o) = &self.detail else { return };
+    /// Returns how far it is scrolled: no further than the last page.
+    fn draw_detail(&self, f: &mut Frame, area: Rect) -> u16 {
+        let Some(o) = &self.detail else { return 0 };
         f.render_widget(Clear, area);
         let info = |k: &str| o.d.info.iter().find(|(key, _)| *key == k).map_or("", |(_, v)| v.as_str());
-        let b = panel(info("name"), fit_title(info("name"), vec![(1, vec![Span::styled(o.pid.to_string(), faded())]), (2, vec![Span::styled(state_word(info("state")).to_string(), faded())])], area.width));
+        let b = panel(info("name"), fit_title(info("name"), vec![(1, vec![Span::styled(o.pid.to_string(), faded())]), (2, vec![Span::styled(if o.gone { "exited" } else { state_word(info("state")) }, faded())])], area.width));
         let r = b.inner(area);
         f.render_widget(b, area);
         let cmdline = info("cmdline");
@@ -2197,12 +2370,16 @@ impl App {
             }
         };
         let lines = if lines.is_empty() { vec![Line::styled("nothing here, or not visible without root", faded())] } else { lines };
-        let p = Paragraph::new(lines).scroll((o.scroll, 0));
-        f.render_widget(if o.tab == 0 { p } else { p.wrap(Wrap { trim: false }) }, body);
+        let p = Paragraph::new(lines);
+        let p = if o.tab == 0 { p } else { p.wrap(Wrap { trim: false }) };
+        let last = p.line_count(body.width).saturating_sub(body.height as usize).min(u16::MAX as usize) as u16;
+        let at = o.scroll.min(last);
+        f.render_widget(p.scroll((at, 0)), body);
+        at
     }
 
     fn draw_help(&self, f: &mut Frame, area: Rect) {
-        let groups: [(&str, &[(&str, &str)]); 6] = [
+        let mut groups: [(&str, &[(&str, &str)]); 6] = [
             ("anywhere", &[("1-5", "tab"), ("tab", "next tab"), ("j/k", "move"), ("/", "filter"), ("< >", "refresh -/+ 100 ms"), ("?", "keys"), ("q", "quit")]),
             ("procs", &[("⏎", "details"), ("x", "term"), ("X", "kill"), ("s", "stop/continue"), ("+ -", "nice"), ("←→", "sort column"), ("r", "reverse"), ("t", "tree"), ("a", "kernel threads")]),
             ("net", &[("⏎", "owner details"), ("d", "disconnect socket"), ("x X", "term/kill owner")]),
@@ -2212,6 +2389,11 @@ impl App {
         ];
         // up to four keys a row, fewer when the overlay is narrow: border, padding and indent take 8
         let room = (area.width.min(84) as usize).saturating_sub(8);
+        // too short for all of them (24 rows): the keys that work here come first
+        if area.height < 26 {
+            let here = if self.detail.is_some() { "details" } else { TABS[self.tab] };
+            groups.sort_by_key(|g| g.0 != here);
+        }
         let mut lines = Vec::new();
         for (name, k) in groups {
             lines.push(Line::styled(name, bold()));
@@ -2303,10 +2485,31 @@ fn center(area: Rect, height: u16, width: u16) -> Rect {
     Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
 }
 
+/// In place of everything else in a window under `MIN`: what it lacks, in as many words as fit.
+fn too_small(f: &mut Frame) {
+    let a = f.area();
+    let more = |least: u16, has: u16, what: &str, how: &str| {
+        let n = least.saturating_sub(has);
+        (n > 0).then(|| format!("{n} {what}{} {how}", if n == 1 { "" } else { "s" }))
+    };
+    let lacks: Vec<String> = [more(MIN.0, a.width, "column", "wider"), more(MIN.1, a.height, "row", "taller")].into_iter().flatten().collect();
+    let title = Line::styled("window too small", bold());
+    let needs = Line::styled(format!("needs {}×{}", MIN.0, MIN.1), bold().fg(YOU));
+    let now = Line::styled(format!("now {}×{}", a.width, a.height), faded());
+    let mut long = vec![title.clone(), Line::default(), Line::raw(format!("make it {}", lacks.join(" and "))), Line::default(), now.clone(), needs.clone()];
+    long.extend([Line::default(), Line::from(keys(&[("q", "quit")])).centered()]);
+    let t = [long, vec![title.clone(), now, needs.clone()], vec![title, needs.clone()], vec![needs]]
+        .into_iter()
+        .map(|l| Paragraph::new(l).centered().wrap(Wrap { trim: true }))
+        .find(|p| p.line_count(a.width) <= a.height as usize)
+        .unwrap_or_else(|| Paragraph::new(format!("{}×{}", MIN.0, MIN.1)));
+    f.render_widget(&t, center(a, t.line_count(a.width) as u16, a.width));
+}
+
 fn gpu_state(state: &str) -> Vec<Span<'static>> {
     match state {
         "asleep" => vec![Span::styled("○ asleep", faded())],
-        "idle" => vec![Span::raw("◐ "), Span::styled("idle", faded())],
+        "idle" | "load unknown" => vec![Span::raw("◐ "), Span::styled(state.to_string(), faded())],
         "can't sleep" => vec![Span::styled("▲ can't sleep", Style::new().fg(WARM))],
         s => vec![Span::raw("● "), Span::styled(s.to_string(), faded())],
     }
@@ -2429,6 +2632,9 @@ mod tests {
         assert_eq!(text(super::fit_title("net", vec![g(0, "69 sockets"), g(2, "20 listening")], 10)), "69 sockets");
         assert_eq!(super::clip("kworker/u64:7", 8), "kworker…");
         assert_eq!(super::clip("lorg", 8), "lorg");
+        // wide characters take two cells: the file name stays, in no more than the budget
+        assert_eq!(super::clip("日本語", 5), "日本…");
+        assert_eq!(super::fit("/日本語/写真.jpg", 10, None).0, "…/写真.jpg");
     }
 
     #[test]
