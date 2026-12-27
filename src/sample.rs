@@ -39,6 +39,7 @@ pub struct Gpu {
     pub busy: Option<f32>,
     pub vram: Option<(u64, u64)>,
     pub temp: Option<f32>,
+    pub watts: Option<f64>, // a discrete card's own meter; `Sys::gpu_watts` has the integrated ones too
 }
 
 #[derive(Clone)]
@@ -77,6 +78,8 @@ pub struct Power {
     pub ac: Option<bool>,
     pub bat: Option<Battery>,
     pub apu: Option<f64>, // watts the cpu and its graphics draw together (amdgpu PPT)
+    pub igpu: Option<f64>, // the graphics' share of those
+    pub cpu: Option<f64>, // the rest of them, or what RAPL counts for the cpu packages
 }
 
 #[derive(Clone, Default)]
@@ -128,7 +131,32 @@ fn integrated(hwmon: &Path) -> bool {
     read(hwmon.join("in1_label")).as_deref() == Some("vddnb")
 }
 
-pub fn power() -> Power {
+/// Watts of the graphics inside an AMD chip, from the driver's table gpu_metrics in version 2.1 (laptop Ryzen 6000
+/// to 8000). What it calls gfx power is the supply that the graphics share with the cores, so the cores'
+/// own watts come off. The cores' cache stays in: on a 6800H that is 1 W idle, 3 W with only the cores busy.
+// ponytail: other versions give None, and the cpu then counts the graphics in; 2.2 to 2.4 (Steam Deck) and
+// 3.0 (Ryzen AI 300) have the graphics' own watts, once there is such a machine to check them on
+fn igpu_watts(m: &[u8]) -> Option<f64> {
+    if m.get(2..4)? != [2, 1] {
+        return None;
+    }
+    let mw = |i: usize| m.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]])).filter(|&v| v != u16::MAX).map(f64::from);
+    mw(48)?; // some chips leave the cores out, and the shared supply alone says nothing about the graphics
+    let cores: f64 = (48..64).step_by(2).filter_map(mw).sum();
+    Some((mw(46)? - cores).max(0.0) / 1000.0)
+}
+
+/// Joules that all cpu packages have used, by a counter that wraps. Only root may read it.
+fn rapl() -> Option<f64> {
+    let zones = fs::read_dir("/sys/class/powercap").ok()?.flatten().map(|e| e.path());
+    // "intel-rapl:0" on AMD too; "intel-rapl:0:0" is a part of it and "intel-rapl-mmio:0" the same again
+    let zones = zones.filter(|z| z.file_name().and_then(|n| n.to_str()?.strip_prefix("intel-rapl:")).is_some_and(|n| !n.contains(':')));
+    let packages = zones.filter(|z| read(z.join("name")).is_some_and(|n| n.starts_with("package")));
+    packages.filter_map(|z| read_num(z.join("energy_uj"))).map(|v| v as f64 / 1e6).reduce(|a, b| a + b)
+}
+
+/// `last`: when RAPL was read before and what it said, as watts are the difference between two looks.
+pub fn power(last: &mut Option<(Instant, f64)>) -> Power {
     let mut p = Power { profile: read("/sys/firmware/acpi/platform_profile"), ..Default::default() };
     let mut supplies: Vec<PathBuf> = fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().map(|e| e.path()).collect();
     supplies.sort();
@@ -155,9 +183,16 @@ pub fn power() -> Power {
     for h in fs::read_dir("/sys/class/hwmon").into_iter().flatten().flatten().map(|e| e.path()) {
         if read(h.join("name")).as_deref() == Some("amdgpu") && integrated(&h) && read(h.join("power1_label")).as_deref() == Some("PPT") {
             p.apu = read_num(h.join("power1_input")).map(|v| v as f64 / 1e6);
+            p.igpu = fs::read(h.join("device/gpu_metrics")).ok().and_then(|m| igpu_watts(&m));
             break;
         }
     }
+    p.cpu = p.apu.map(|a| (a - p.igpu.unwrap_or(0.0)).max(0.0)).or_else(|| {
+        let now = (Instant::now(), rapl()?);
+        let (at, joules) = last.replace(now)?;
+        // less than before: the counter wrapped, so wait for the next look
+        Some((now.1 - joules) / (now.0 - at).as_secs_f64()).filter(|w| *w >= 0.0 && w.is_finite())
+    });
     p
 }
 
@@ -165,6 +200,9 @@ impl Sys {
     pub fn cpu_temp(&self) -> Option<f64> {
         let cpu = ["k10temp", "coretemp", "zenpower"];
         self.sensors.iter().find(|s| cpu.contains(&s.chip.as_str())).map(|s| s.value)
+    }
+    pub fn gpu_watts(&self, g: &Gpu) -> Option<f64> {
+        g.watts.or(self.power.igpu.filter(|_| g.kind == "igpu"))
     }
     pub fn gpu_busy(&self) -> Option<f32> {
         self.gpus.iter().filter_map(|g| g.busy).reduce(f32::max)
@@ -233,8 +271,12 @@ impl Sampler {
         let shared = Arc::clone(&sensors);
         std::thread::spawn(move || {
             let mut all = false;
+            let mut rapl = None;
             loop {
-                let s = (self::sensors(all), if all { power() } else { Power::default() });
+                if !all {
+                    rapl = None; // or the first watts back on the hardware tab would be the mean since it was left
+                }
+                let s = (self::sensors(all), if all { power(&mut rapl) } else { Power::default() });
                 // a request for the other set that came in meanwhile makes this read stale
                 match rx.try_recv() {
                     Ok(a) => {
@@ -281,7 +323,7 @@ impl Sampler {
 
     /// Every sensor, read now: for the first frame of the hardware tab. The thread keeps it fresh after.
     pub fn all_sensors_now(&mut self) -> (Vec<Sensor>, Power) {
-        let s = (sensors(true), power());
+        let s = (sensors(true), power(&mut None));
         if let Ok(mut g) = self.sensors.lock() {
             *g = s.clone();
         }
@@ -474,7 +516,7 @@ impl Sampler {
                     let name = self.radeon.clone().filter(|r| kind == "igpu" && r.rsplit(' ').next().is_some_and(|n| slot.contains(n))).unwrap_or(slot);
                     let load = drm_load.get(&addr);
                     let state = if status(&dev).as_deref() == Some("suspended") { "asleep" } else if load.is_some() { "in use" } else { "idle" };
-                    let mut g = Gpu { kind, name, state, busy: None, vram: None, temp: None };
+                    let mut g = Gpu { kind, name, state, busy: None, vram: None, temp: None, watts: None };
                     // these reads wake a sleeping card, and would keep one that nobody uses from falling asleep
                     if state == "in use" || kind == "igpu" && state == "idle" {
                         // ponytail: Intel gives no load for the card, so it is the busiest engine of the
@@ -482,6 +524,9 @@ impl Sampler {
                         let engines = load.filter(|l| intel && !l.is_empty()).map(|l| l.values().fold(0.0, |a: f64, &b| a.max(b)));
                         g.busy = read_num(dev.join("gpu_busy_percent")).map(|v| v as f32).or(engines.map(|v| (v * 100.0).min(100.0) as f32));
                         g.vram = read_num(dev.join("mem_info_vram_used")).zip(read_num(dev.join("mem_info_vram_total")));
+                        // integrated, power1 is the whole chip: see `power`
+                        let own = hwmon.as_ref().filter(|_| kind == "dgpu");
+                        g.watts = own.and_then(|h| ["power1_average", "power1_input"].iter().find_map(|p| read_num(h.join(p)))).map(|w| w as f64 / 1e6);
                         // xe has no temp1: its package is temp2
                         g.temp = hwmon.and_then(|h| ["temp1_input", "temp2_input"].iter().find_map(|t| read_num(h.join(t)))).map(|t| t as f32 / 1000.0);
                     }
@@ -516,7 +561,7 @@ impl Nv {
         // asleep, its memory is powered off ("Video Memory: Off" in /proc/driver/nvidia), so 0 of the
         // total last seen. The size is only known from NVML, which would wake the card: until the first
         // wake ever it is 0, shown as unknown
-        let mut g = Gpu { kind: "dgpu", name, state: "asleep", busy: None, vram: Some((0, self.vram.map_or(0, |(_, t)| t))), temp: None };
+        let mut g = Gpu { kind: "dgpu", name, state: "asleep", busy: None, vram: Some((0, self.vram.map_or(0, |(_, t)| t))), temp: None, watts: None };
         if status.as_deref() == Some("suspended") {
             self.empty = None; // the next wake is news: ask then
             return g;
@@ -569,6 +614,7 @@ impl Nv {
         g.state = "in use";
         g.busy = d.utilization_rates().ok().map(|u| u.gpu as f32);
         g.temp = d.temperature(TemperatureSensor::Gpu).ok().map(|t| t as f32);
+        g.watts = d.power_usage().ok().map(|mw| mw as f64 / 1000.0);
         let by_pid: HashMap<i32, usize> = procs.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
         // NVML samples each process about twice a second: a faster refresh finds nothing new most times and
         // a slower one finds several, so keep the newest per process instead of adding up what came back
@@ -1375,6 +1421,16 @@ mod tests {
         assert_eq!((xe.vram, xe.engines), (3 << 20, vec![("rcs".into(), 25, 100)]));
         assert_eq!(cpu_list("0-2,5,8-9"), [0, 1, 2, 5, 8, 9]);
         assert_eq!([-62.0, 0.0, 41.5, 127.0].map(real_temp), [false, false, true, false]);
+        // the shared supply less the cores; nothing without the cores or for another version
+        let mut m = [0xff; 120];
+        m[2..4].copy_from_slice(&[2, 1]);
+        m[46..48].copy_from_slice(&34600u16.to_le_bytes());
+        assert_eq!(igpu_watts(&m), None);
+        m[48..50].copy_from_slice(&12000u16.to_le_bytes());
+        m[50..52].copy_from_slice(&600u16.to_le_bytes());
+        assert_eq!((igpu_watts(&m), igpu_watts(&m[..40])), (Some(22.0), None));
+        m[2] = 3;
+        assert_eq!(igpu_watts(&m), None);
         // one battery in charge units with a negative current, one in energy units
         let ah = battery(|f| Some(match f { "charge_now" => "2000000", "charge_full" => "4000000", "charge_full_design" => "5000000", "voltage_min_design" => "10000000", "voltage_now" => "11000000", "current_now" => "-1000000", "status" => "Discharging", "capacity" => "50", _ => return None }.into()));
         assert_eq!((ah.now, ah.full, ah.design, ah.watts), (20.0, 40.0, 50.0, 11.0));
