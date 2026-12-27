@@ -1555,12 +1555,13 @@ impl App {
         let inner = b.inner(area);
         f.render_widget(b, area);
         let shown: Vec<&Disk> = self.disks.iter().filter(|d| d.space.is_some() || d.failing() || d.worn()).collect();
-        let n = 3 + s.gpus.len() + shown.len() + s.power.bat.is_some() as usize + (s.swap.0 > 0) as usize + !self.fans().is_empty() as usize;
+        let draw: Vec<(&str, f64)> = s.power.cpu.map(|w| ("cpu", w)).into_iter().chain(s.gpus.iter().filter_map(|g| Some((g.kind, s.gpu_watts(g)?)))).collect();
+        let n = 3 + s.gpus.len() + shown.len() + !draw.is_empty() as usize + s.power.bat.is_some() as usize + (s.swap.0 > 0) as usize + !self.fans().is_empty() as usize;
         let two = inner.width >= 88 && (inner.height as usize) < n + 4;
         let width = if two { (inner.width - 2) / 2 } else { inner.width };
 
         // the controllers' names are the longest labels: "nvme0", "mmcblk0"
-        let lw = self.disks.iter().map(|d| d.ctrl.len()).max().unwrap_or(0).clamp(4, 7) + 1;
+        let lw = self.disks.iter().map(|d| d.ctrl.len()).max().unwrap_or(0).clamp(5, 7) + 1; // 5 for "power"
         let label = |l: &str| Span::styled(format!("{l:<lw$.lw$}"), faded());
         let deg = |t: Option<f64>, max: f64| t.map_or(Span::raw(""), |t| Span::styled(format!("{t:.0}°C"), level(t / max)));
         // a gauge, its percentage and one more fact, in the same columns on every row
@@ -1603,6 +1604,16 @@ impl App {
         }
         if s.swap.0 > 0 {
             rows.push(gauge("swap", of(s.swap), of(s.swap), Style::new(), Span::raw(human(s.swap.0 as f64))));
+        }
+        if !draw.is_empty() {
+            let mut l = vec![label("power")];
+            for (i, (kind, w)) in draw.into_iter().enumerate() {
+                let v = [vec![Span::styled(format!("{}{kind} ", if i > 0 { "  " } else { "" }), faded())], watts(w)].concat();
+                if l.iter().chain(&v).map(Span::width).sum::<usize>() <= width as usize {
+                    l.extend(v);
+                }
+            }
+            rows.push(Line::from(l));
         }
         let fans: Vec<String> = self.fans().iter().map(|x| format!("{:.0}", x.value)).collect();
         if !fans.is_empty() {
@@ -1696,24 +1707,12 @@ impl App {
     /// The load, uptime and total over a 0–100% graph, then a row per core when `per_core`.
     fn cpu_panel(&self, f: &mut Frame, area: Rect, per_core: bool) {
         let s = &self.sys;
-        let mut info = vec![Span::raw(self.sampler.as_ref().map_or(String::new(), |x| x.model.clone()))];
-        let mut model = true;
-        if let Some(t) = s.cpu_temp() {
-            info.push(Span::styled(format!("  {t:.0}°C"), level(t / 95.0)));
-            if !fits("cpu", &info, area.width) {
-                model = false;
-                info.remove(0); // the model goes before the temperature
-                info[0].content = info[0].content.trim_start().to_string().into();
-            }
-        }
-        if let Some(g) = s.ghz.filter(|_| model) {
-            // the clock goes first when the title is short of room, and with the model
-            let ghz = [Span::raw(format!("  {g:.1}")), Span::styled(" GHz", faded())];
-            if 7 + info.iter().chain(&ghz).map(Span::width).sum::<usize>() <= area.width.saturating_sub(2) as usize {
-                info.splice(1..1, ghz);
-            }
-        }
-        let b = hw_panel("cpu", info);
+        // short of room the clock goes first, then the model, then the watts
+        let mut info = vec![(2, vec![Span::raw(self.sampler.as_ref().map_or(String::new(), |x| x.model.clone()))])];
+        info.extend(s.ghz.map(|g| (3, vec![Span::raw(format!("{g:.1}")), Span::styled(" GHz", faded())])));
+        info.extend(s.cpu_temp().map(|t| (0, vec![Span::styled(format!("{t:.0}°C"), level(t / 95.0))])));
+        info.extend(s.power.cpu.map(|w| (1, watts(w))));
+        let b = hw_panel("cpu", fit_title("cpu", info, area.width));
         let inner = b.inner(area);
         f.render_widget(b, area);
         let n = s.cores.len().max(1);
@@ -1766,7 +1765,7 @@ impl App {
         }
     }
 
-    /// One card: kind and name in the title, then state, temperature and load, then its memory, then a
+    /// One card: kind and name in the title, then state, temperature, watts and load, then its memory, then a
     /// 0–100% load graph in the rest. The rows stay, blank, while it is asleep or idle, so nothing jumps.
     fn gpu_card(&self, f: &mut Frame, area: Rect, i: usize) {
         let g = &self.sys.gpus[i];
@@ -1782,6 +1781,13 @@ impl App {
         let mut l = gpu_state(g.state);
         if let Some(t) = g.temp {
             l.push(Span::styled(format!("  {t:.0}°C"), level(t as f64 / 95.0)));
+        }
+        if let Some(p) = self.sys.gpu_watts(g) {
+            let v = [vec![Span::raw("  ")], watts(p)].concat();
+            // the load at the right edge keeps its room: two of air and "100%"
+            if l.iter().chain(&v).map(Span::width).sum::<usize>() + 6 <= w {
+                l.extend(v);
+            }
         }
         if let Some(b) = g.busy {
             let pct = format!("{b:.0}%");
@@ -2504,6 +2510,11 @@ fn too_small(f: &mut Frame) {
         .find(|p| p.line_count(a.width) <= a.height as usize)
         .unwrap_or_else(|| Paragraph::new(format!("{}×{}", MIN.0, MIN.1)));
     f.render_widget(&t, center(a, t.line_count(a.width) as u16, a.width));
+}
+
+/// Whole watts: the split between a cpu and its graphics is no finer than that.
+fn watts(w: f64) -> Vec<Span<'static>> {
+    vec![Span::raw(format!("{w:.0}")), Span::styled(" W", faded())]
 }
 
 fn gpu_state(state: &str) -> Vec<Span<'static>> {

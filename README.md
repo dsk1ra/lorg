@@ -34,7 +34,7 @@ Type a path in **files**. You get every process that has something in it open, m
 
 ![The hardware tab: CPU, graphics cards, memory, storage health, sensors, power and network](docs/hardware.png)
 
-**hardware** shows how worn the battery is, how many hours a drive has run and whether it reports errors, next to the usual loads and temperatures. None of it needs root. An NVIDIA card that is asleep stays asleep: lorg waits for something else to wake it.
+**hardware** shows how worn the battery is, how many hours a drive has run and whether it reports errors, next to the usual loads, temperatures and watts. None of it needs root, except [the watts of some CPUs](#what-works-where). An NVIDIA card that is asleep stays asleep: lorg waits for something else to wake it.
 
 ## Does it fit my window?
 
@@ -62,7 +62,7 @@ Below 30×10, lorg only says how many columns or rows are missing, and ignores e
 
 - **btop** if you want themes, a mouse, or macOS and BSD.
 - **atop** if the history must be complete. It logs every active process, while lorg keeps at most the 30 busiest of each sample.
-- **nvtop** for the GPU's clocks, power draw and video engines.
+- **nvtop** for the GPU's clocks and video engines.
 - **lsof** and **ss** in scripts. lorg has no plain-text output.
 
 ## Install
@@ -115,9 +115,11 @@ lorg is developed on Fedora 45 with an AMD CPU, AMD and NVIDIA graphics and NVMe
 
 | | shown | not shown |
 |---|---|---|
-| AMD and NVIDIA GPUs | load, memory, temperature | |
-| Intel GPUs | load of the programs lorg can see, so of all with `sudo` | memory |
-| nouveau | name, whether in use | load, memory, temperature |
+| AMD CPUs with graphics inside | load, temperature, watts; most Ryzen 6000 to 8000 laptops split the watts between CPU and graphics, to within about 3 W | on others the CPU's watts include the graphics |
+| other CPUs | load, temperature, watts with `sudo` | |
+| AMD and NVIDIA GPUs | load, memory, temperature, watts | |
+| Intel GPUs | load of the programs lorg can see, so of all with `sudo` | memory, watts |
+| nouveau | name, whether in use | load, memory, temperature, watts |
 | NVMe drives | space, speed, SMART health | |
 | SATA drives | space, speed, health, temperature, hours, bad sectors | data read and written |
 | USB and virtual drives | space, speed | health |
