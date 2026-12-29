@@ -1565,17 +1565,22 @@ impl App {
         let label = |l: &str| Span::styled(format!("{l:<lw$.lw$}"), faded());
         let deg = |t: Option<f64>, max: f64| t.map_or(Span::raw(""), |t| Span::styled(format!("{t:.0}°C"), level(t / max)));
         // a gauge, its percentage and one more fact, in the same columns on every row
-        let gauge = |l: &str, v: f64, near: f64, style: Style, end: Span<'static>| {
+        // `mid` takes its room from the bar
+        let gauge_mid = |l: &str, v: f64, near: f64, style: Style, mid: Vec<Span<'static>>, end: Span<'static>| {
             let mut r = vec![label(l)];
-            r.extend(bar(v, (width as usize).saturating_sub(lw + 5 + 8), style));
+            r.extend(bar(v, (width as usize).saturating_sub(lw + 5 + 8 + mid.iter().map(Span::width).sum::<usize>()), style));
             r.push(Span::styled(format!("{:>5}", format!("{:.0}%", v * 100.0)), bold().patch(level(near))));
+            r.extend(mid);
             r.push(Span::raw(" ".repeat(8usize.saturating_sub(end.width()))));
             r.push(end);
             Line::from(r)
         };
+        let gauge = |l: &str, v: f64, near: f64, style: Style, end: Span<'static>| gauge_mid(l, v, near, style, vec![], end);
         let of = |(u, t): (u64, u64)| u as f64 / t.max(1) as f64;
         let cpu = s.cpu as f64 / 100.0;
-        let mut rows = vec![gauge("cpu", cpu, cpu, Style::new(), deg(s.cpu_temp(), 95.0)), gauge("ram", of(s.mem), of(s.mem), Style::new(), Span::raw(human(s.mem.0 as f64)))];
+        // the clock beside the load, unless that leaves too little of the bar to read
+        let clock = s.ghz.filter(|_| width as usize >= lw + 5 + 8 + 9 + 6).map_or(vec![], |g| vec![Span::raw(format!("  {g:.1}")), Span::styled(" GHz", faded())]);
+        let mut rows = vec![gauge_mid("cpu", cpu, cpu, Style::new(), clock, deg(s.cpu_temp(), 95.0)), gauge("ram", of(s.mem), of(s.mem), Style::new(), Span::raw(human(s.mem.0 as f64)))];
         for g in &s.gpus {
             rows.push(match g.busy {
                 Some(b) => gauge(g.kind, b as f64 / 100.0, b as f64 / 100.0, Style::new(), deg(g.temp.map(f64::from), 95.0)),
@@ -1707,11 +1712,13 @@ impl App {
     /// The load, uptime and total over a 0–100% graph, then a row per core when `per_core`.
     fn cpu_panel(&self, f: &mut Frame, area: Rect, per_core: bool) {
         let s = &self.sys;
-        // short of room the clock goes first, then the model, then the watts
-        let mut info = vec![(2, vec![Span::raw(self.sampler.as_ref().map_or(String::new(), |x| x.model.clone()))])];
-        info.extend(s.ghz.map(|g| (3, vec![Span::raw(format!("{g:.1}")), Span::styled(" GHz", faded())])));
+        // short of room the clock goes first, then the model, then the watts; narrow, with no rows per core,
+        // the clock outlasts both
+        let clock = if per_core { 4 } else { 1 };
+        let mut info = vec![(3, vec![Span::raw(self.sampler.as_ref().map_or(String::new(), |x| x.model.clone()))])];
+        info.extend(s.ghz.map(|g| (clock, vec![Span::raw(format!("{g:.1}")), Span::styled(" GHz", faded())])));
         info.extend(s.cpu_temp().map(|t| (0, vec![Span::styled(format!("{t:.0}°C"), level(t / 95.0))])));
-        info.extend(s.power.cpu.map(|w| (1, watts(w))));
+        info.extend(s.power.cpu.map(|w| (2, watts(w))));
         let b = hw_panel("cpu", fit_title("cpu", info, area.width));
         let inner = b.inner(area);
         f.render_widget(b, area);
